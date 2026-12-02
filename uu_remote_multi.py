@@ -18,9 +18,16 @@ from pathlib import Path
 
 SOURCE_ID = b"com.netease.uuremote"
 PROFILE_ID = b"com.netease.uualt002"
-SOURCE_SHA256 = "1eaf621a2cf3afdfbb63dbd901ba28af7609b40ab25cd9176a710647ade54f88"
-SUPPORTED_VERSION = ("4.48.3", "635")
-DIRECTORY_OFFSETS = (0x2ACFDAC, 0x2AD0530)
+SUPPORTED_BUILDS = {
+    ("4.48.3", "635"): (
+        "1eaf621a2cf3afdfbb63dbd901ba28af7609b40ab25cd9176a710647ade54f88",
+        (0x2ACFDAC, 0x2AD0530),
+    ),
+    ("4.48.4", "636"): (
+        "c000ea861147c498aa5e846cc9c133a51b3509eb025e463d1a9b4144b029279d",
+        (0x2ACF758, 0x2ACFEDC),
+    ),
+}
 PROFILE_DIRECTORY = b"UUSecond"
 
 
@@ -47,24 +54,26 @@ def validate_source(source):
     if info.get("CFBundleIdentifier") != SOURCE_ID.decode():
         raise ValueError("Source must be the original com.netease.uuremote app")
     version = (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"))
-    if version != SUPPORTED_VERSION:
-        raise ValueError(f"Unsupported UU version {version}; supported: {SUPPORTED_VERSION}")
-    data = (source / "Contents/MacOS/UURemote").read_bytes()
-    if hashlib.sha256(data).hexdigest() != SOURCE_SHA256:
-        raise ValueError("Unknown or modified executable; refusing version-specific patches")
-    for offset in DIRECTORY_OFFSETS:
-        if data[offset:offset+16] != arm64_string(b"UURemote"):
-            raise ValueError(f"Unexpected instruction sequence at {offset:#x}")
+    if version not in SUPPORTED_BUILDS:
+        supported = ", ".join(f"{release} ({number})" for release, number in SUPPORTED_BUILDS)
+        raise ValueError(f"Unsupported UU version {version}; supported: {supported}")
+    validate_main((source / "Contents/MacOS/UURemote").read_bytes(), version)
     return source, info
 
 
-def patch_main(data):
-    # Guard the entire original executable before changing any instructions.
-    if hashlib.sha256(data).hexdigest() != SOURCE_SHA256:
-        raise ValueError("Executable checksum mismatch")
-    for offset in DIRECTORY_OFFSETS:
+def validate_main(data, version):
+    checksum, offsets = SUPPORTED_BUILDS[version]
+    if hashlib.sha256(data).hexdigest() != checksum:
+        raise ValueError("Original executable checksum mismatch")
+    for offset in offsets:
         if data[offset:offset+16] != arm64_string(b"UURemote"):
             raise ValueError("Shared-state instruction mismatch")
+    return offsets
+
+
+def patch_main(data, version):
+    # Guard the entire original executable before changing any instructions.
+    for offset in validate_main(data, version):
         data = data[:offset] + arm64_string(PROFILE_DIRECTORY) + data[offset+16:]
     return data
 
@@ -87,15 +96,53 @@ def add_isolation_library(data):
     return bytes(result)
 
 
-def build(source, destination):
+def generated_copy(app):
+    manifest = json.loads((app / "Contents/Resources/uu-multi-build.json").read_text())
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    if (manifest.get("tool") != "uu-remote-multi"
+            or manifest.get("profile_id") != PROFILE_ID.decode()
+            or info.get("CFBundleIdentifier") != PROFILE_ID.decode()):
+        raise ValueError("Destination is not a generated UU Multi copy")
+
+
+def replace_copy(staged, destination):
+    generated_copy(destination)
+    if process_ids(destination, include_updater=True):
+        raise ValueError("Quit UU Remote Account 2 and its updater before replacing it")
+    backup_dir = Path(tempfile.mkdtemp(prefix=".uu-multi-backup-", dir=destination.parent))
+    backup = backup_dir / (destination.name + ".disabled")
+    try:
+        destination.rename(backup)
+    except OSError:
+        backup_dir.rmdir()
+        raise
+    try:
+        staged.rename(destination)
+    except OSError:
+        backup.rename(destination)
+        backup_dir.rmdir()
+        raise
+    print(f"Previous copy saved: {backup}")
+
+
+def build(source, destination, replace=False):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError("This version supports Apple Silicon macOS only")
     source, info = validate_source(source)
-    destination = Path(destination).expanduser().resolve()
+    version = (info["CFBundleShortVersionString"], info["CFBundleVersion"])
+    destination = Path(destination).expanduser()
+    if destination.is_symlink():
+        raise ValueError("Use the real destination path instead of a symbolic link")
+    destination = destination.resolve()
     if destination == source or source in destination.parents:
         raise ValueError("Destination must be outside the original app")
-    if destination.exists():
-        raise FileExistsError(f"Destination already exists: {destination}")
+    exists = destination.exists()
+    if exists:
+        if not replace:
+            raise FileExistsError(f"Destination already exists: {destination}")
+        generated_copy(destination)
+        if process_ids(destination, include_updater=True):
+            raise ValueError("Quit UU Remote Account 2 and its updater before replacing it")
     if destination.suffix != ".app":
         raise ValueError("Destination must end in .app")
     command("/usr/bin/codesign", "--verify", "--deep", "--strict", source)
@@ -106,7 +153,7 @@ def build(source, destination):
         staged = Path(scratch) / destination.name
         shutil.copytree(source, staged, symlinks=True)
         main_path = staged / "Contents/MacOS/UURemote"
-        main_path.write_bytes(patch_main(main_path.read_bytes()))
+        main_path.write_bytes(patch_main(main_path.read_bytes(), version))
         for path in staged.rglob("*"):
             if not path.is_file() or path.is_symlink() or "_CodeSignature" in path.parts:
                 continue
@@ -150,17 +197,33 @@ def build(source, destination):
                 "-arch", "arm64", "-framework", "Foundation", "-framework", "Security",
                 "-framework", "IOKit", Path(__file__).with_name("profile_isolation.m"), "-o", library)
         manifest = {"tool": "uu-remote-multi", "profile_id": PROFILE_ID.decode(),
-                    "source_version": list(SUPPORTED_VERSION),
-                    "source_sha256": SOURCE_SHA256, "architecture": "arm64",
+                    "source_version": list(version),
+                    "source_sha256": SUPPORTED_BUILDS[version][0], "architecture": "arm64",
                     "changes": changes}
         (staged / "Contents/Resources/uu-multi-build.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         command("/usr/bin/codesign", "--force", "--deep", "--sign", "-", staged)
         command("/usr/bin/codesign", "--verify", "--deep", "--strict", staged)
         # Confirm that the original executable was not changed during the build.
-        validate_source(source)
-        os.rename(staged, destination)
+        _, current_info = validate_source(source)
+        if (current_info["CFBundleShortVersionString"], current_info["CFBundleVersion"]) != version:
+            raise ValueError("Original UU version changed during build; rerun the tool")
+        if exists:
+            replace_copy(staged, destination)
+        else:
+            os.rename(staged, destination)
     return destination
+
+
+def process_ids(app, rows=None, include_updater=False):
+    if rows is None:
+        rows = command("/bin/ps", "-axo", "pid,comm").decode().splitlines()
+    executables = {(app / "Contents/MacOS/UURemote").resolve()}
+    if include_updater:
+        executables.add((app / "Contents/Helpers/UURemoteUpdater.app/Contents/MacOS/UURemoteUpdater").resolve())
+    return [int(parts[0]) for parts in (row.strip().split(None, 1) for row in rows)
+            if len(parts) == 2 and parts[0].isdigit() and Path(parts[1]).is_absolute()
+            and Path(parts[1]).resolve() in executables]
 
 
 def check_running(source, destination):
@@ -193,20 +256,14 @@ def check_running(source, destination):
     second_user_id = second_user.get("userId")
     rows = command("/bin/ps", "-axo", "pid,comm").decode().splitlines()
 
-    def count(app):
-        executable = (app / "Contents/MacOS/UURemote").resolve()
-        return sum(len(parts) == 2 and Path(parts[1]).is_absolute()
-                   and Path(parts[1]).resolve() == executable
-                   for parts in (row.strip().split(None, 1) for row in rows))
-
     # Deliberately return booleans, never account identifiers or assist codes.
     checks = {
         "original_signed_in": original_status.get("isLoggedIn") is True,
         "second_signed_in": second_status.get("isLoggedIn") is True,
         "different_accounts": bool(original_user_id and second_user_id and original_user_id != second_user_id),
         "different_device_ids": bool(original_id and second_id and original_id != second_id),
-        "one_original_main_process": count(source) == 1,
-        "one_second_main_process": count(destination) == 1,
+        "one_original_main_process": len(process_ids(source, rows)) == 1,
+        "one_second_main_process": len(process_ids(destination, rows)) == 1,
     }
     return {"checks": checks, "all_checks_passed": all(checks.values())}
 
@@ -217,6 +274,8 @@ def main():
     parser.add_argument("--output", type=Path,
                         default=Path.home() / "Applications/UU Remote Account 2.app")
     parser.add_argument("--launch", action="store_true")
+    parser.add_argument("--replace", action="store_true",
+                        help="Back up and replace an existing, closed copy after verifying the new build")
     parser.add_argument("--check", action="store_true", help="Check the two live profiles without displaying account or device IDs")
     args = parser.parse_args()
     try:
@@ -224,7 +283,7 @@ def main():
             result = check_running(args.source, args.output)
             print(json.dumps(result, indent=2))
             return 0 if result["all_checks_passed"] else 1
-        app = build(args.source, args.output)
+        app = build(args.source, args.output, replace=args.replace)
         print(f"Created: {app}")
         if args.launch:
             command("/usr/bin/open", "-n", app)
